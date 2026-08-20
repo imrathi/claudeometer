@@ -1,15 +1,26 @@
 import AppKit
 import ClaudeUsageBarCore
+import os
 
-/// Thin `@MainActor` bridge between `ClaudeUsageBarCore`'s `AccountManager` and the
-/// menu-bar UI. Holds no business logic of its own — it caches the last-known
-/// `AccountsFile` snapshot, schedules the auto-revert timer, and builds
-/// `NSMenuItem`s from that cache.
+/// `@MainActor` bridge between `ClaudeUsageBarCore`'s `AccountManager` and the
+/// menu-bar UI. It caches account state, schedules revert/recovery timers, and
+/// builds `NSMenuItem`s from that cache.
 @MainActor
 final class MultiAccountController {
     private let manager: AccountManager
     private let detector = ClaudeProcessDetector()
+    private let logger = Logger(subsystem: "Claudeometer", category: "MultiAccountController")
     private var revertTimer: Timer?
+    private var recoveryTimer: Timer?
+    /// Exit-only monitors for the exact Claude processes that existed when the
+    /// credential changed. Cancelling these sources only stops observation; it
+    /// never sends a signal to the observed process.
+    private var profileExitSources: [Int32: any DispatchSourceProcess] = [:]
+    private var observedExitedProfileProcessIDs: Set<Int32> = []
+    private let profileExitQueue = DispatchQueue(
+        label: "Claudeometer.ClaudeProfileExit",
+        qos: .userInitiated
+    )
     /// One-shot timer firing 10 minutes before `revertTimer`, so the borrower
     /// gets an early warning instead of only finding out when the badge
     /// disappears. Invalidated everywhere `revertTimer` is (see
@@ -50,11 +61,12 @@ final class MultiAccountController {
 
     /// First-run self-capture and auto-revert scheduling.
     func start() {
-        // TODO (M2): a crash between the Keychain overwrite and the accounts.json
-        // save (see AccountManager.switchTo/revert) can leave a borrowed account
-        // active with no badge and no auto-revert armed. start() should reconcile
-        // on launch: compare the live Claude Code item's fingerprint against the
-        // recorded self/borrow vault blobs and re-arm the revert if they disagree.
+        guard reconcileOrScheduleRetry() else {
+            reload()
+            scheduleRevert()
+            onChange?()
+            return
+        }
         if manager.snapshot().selfAccount == nil {
             // Capture whatever Claude Code is currently logged in as, as "Me".
             // Best-effort: the user may not have run `claude /login` yet, so this
@@ -169,6 +181,7 @@ final class MultiAccountController {
     func saveCurrentAccount(label: String) -> String? {
         do {
             _ = try manager.captureCurrent(label: label, isSelf: false)
+            _ = reconcileOrScheduleRetry()
             reload()
             onChange?()
             return nil
@@ -188,12 +201,20 @@ final class MultiAccountController {
             reload()
         }
         do {
-            try manager.switchTo(accountId: id, duration: seconds)
+            let existingClaudeProcessIDs = detector.runningClaudeProcessIDs()
+            armProfileProcessExitObservers(existingClaudeProcessIDs)
+            try manager.switchTo(
+                accountId: id,
+                duration: seconds,
+                existingClaudeProcessIDs: existingClaudeProcessIDs
+            )
+            _ = reconcileOrScheduleRetry()
             reload()
             scheduleRevert()
             onChange?()
             return .switched(claudeRunning: detector.isClaudeRunning())
         } catch {
+            _ = reconcileOrScheduleRetry()
             return .failed(Self.friendlyMessage(for: error))
         }
     }
@@ -213,12 +234,20 @@ final class MultiAccountController {
         }
         do {
             let account = try manager.importAccount(label: label, blob: blob)
-            try manager.switchTo(accountId: account.id, duration: seconds)
+            let existingClaudeProcessIDs = detector.runningClaudeProcessIDs()
+            armProfileProcessExitObservers(existingClaudeProcessIDs)
+            try manager.switchTo(
+                accountId: account.id,
+                duration: seconds,
+                existingClaudeProcessIDs: existingClaudeProcessIDs
+            )
+            _ = reconcileOrScheduleRetry()
             reload()
             scheduleRevert()
             onChange?()
             return nil
         } catch {
+            _ = reconcileOrScheduleRetry()
             return Self.friendlyMessage(for: error)
         }
     }
@@ -228,9 +257,22 @@ final class MultiAccountController {
     /// manual "Switch back to Me" tap is user-initiated and shouldn't post a
     /// "borrow ended" notification. The borrowed label is captured BEFORE
     /// `manager.revert()` runs, since `state` no longer has it afterward.
-    func switchBack(notify: Bool = false) {
+    @discardableResult
+    func switchBack(notify: Bool = false) -> String? {
         let borrowedLabel = state.activeBorrow.flatMap { state.account(id: $0.activeAccountId)?.label }
-        try? manager.revert()
+        do {
+            let existingClaudeProcessIDs = detector.runningClaudeProcessIDs()
+            armProfileProcessExitObservers(existingClaudeProcessIDs)
+            try manager.revert(existingClaudeProcessIDs: existingClaudeProcessIDs)
+            _ = reconcileOrScheduleRetry()
+        } catch {
+            logger.error("account revert failed: \(String(describing: error), privacy: .public)")
+            _ = reconcileOrScheduleRetry()
+            reload()
+            scheduleRevert(minimumDelay: 60)
+            onChange?()
+            return Self.friendlyMessage(for: error)
+        }
         revertTimer?.invalidate()
         revertTimer = nil
         endingSoonTimer?.invalidate()
@@ -240,20 +282,21 @@ final class MultiAccountController {
         if notify, let borrowedLabel {
             onBorrowEnded?(borrowedLabel)
         }
+        return nil
     }
 
     func isClaudeRunning() -> Bool { detector.isClaudeRunning() }
 
-    private func scheduleRevert() {
+    private func scheduleRevert(minimumDelay: TimeInterval = 1) {
         revertTimer?.invalidate()
         endingSoonTimer?.invalidate()
         guard let borrow = state.activeBorrow, let active = state.account(id: borrow.activeAccountId) else { return }
-        let delay = max(1, borrow.remaining(now: Date()))
+        let delay = max(minimumDelay, borrow.remaining(now: Date()))
         let label = active.label
         revertTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 // AUTO-revert path — notify the borrower their access just ended.
-                self?.switchBack(notify: true)
+                _ = self?.switchBack(notify: true)
             }
         }
         if delay > 600 {
@@ -275,8 +318,127 @@ final class MultiAccountController {
             return "That account no longer exists. It may have been removed."
         case AccountManager.ManagerError.noActiveClaudeCredential:
             return "No active Claude Code login found. Use the Login item to sign in first."
+        case AccountManager.ManagerError.rollbackIncomplete:
+            return "The account switch could not be completed or safely rolled back. Claudeometer will keep retrying recovery; do not remove saved accounts yet."
         default:
             return error.localizedDescription
         }
+    }
+
+    private func reconcileOrScheduleRetry() -> Bool {
+        do {
+            try manager.reconcilePendingWork()
+            var pending = manager.snapshot()
+            if pending.profileInvalidationPending {
+                let runningProcessIDs = detector.runningClaudeProcessIDs()
+                let relevantProcessIDs: Set<Int32>
+                if let recordedProcessIDs = pending.profileInvalidationProcessIDs {
+                    relevantProcessIDs = Set(recordedProcessIDs)
+                        .intersection(runningProcessIDs)
+                        .subtracting(observedExitedProfileProcessIDs)
+                } else {
+                    // Backward-compatible recovery for state written before exact
+                    // process IDs were persisted.
+                    relevantProcessIDs = runningProcessIDs.subtracting(observedExitedProfileProcessIDs)
+                }
+
+                if relevantProcessIDs.isEmpty {
+                    try manager.finishProfileReconciliation()
+                    pending = manager.snapshot()
+                    cancelProfileExitSources()
+                } else {
+                    watchForProfileProcessExits(relevantProcessIDs)
+                }
+            }
+            let shouldKeepReconciling = pending.pendingTransaction != nil
+                || !pending.pendingCredentialDeletions.isEmpty
+                || pending.profileInvalidationPending
+            if shouldKeepReconciling {
+                scheduleRecoveryTimer()
+            } else {
+                recoveryTimer?.invalidate()
+                recoveryTimer = nil
+                cancelProfileExitSources()
+            }
+            return true
+        } catch {
+            logger.error("pending account recovery failed: \(String(describing: error), privacy: .public)")
+            scheduleRecoveryTimer()
+            return false
+        }
+    }
+
+    private func scheduleRecoveryTimer() {
+        guard recoveryTimer == nil else { return }
+        // Exit dispatch sources are the immediate path; this short timer is only
+        // a fallback for missed process events and transient Keychain/config locks.
+        recoveryTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let recovered = self.reconcileOrScheduleRetry()
+                self.reload()
+                if recovered { self.scheduleRevert() }
+                self.onChange?()
+            }
+        }
+    }
+
+    private func watchForProfileProcessExits(_ processIDs: Set<Int32>) {
+        let noLongerRelevant = Set(profileExitSources.keys).subtracting(processIDs)
+        for processID in noLongerRelevant {
+            profileExitSources[processID]?.cancel()
+            profileExitSources[processID] = nil
+        }
+        armProfileProcessExitObservers(processIDs)
+    }
+
+    private func armProfileProcessExitObservers(_ processIDs: Set<Int32>) {
+        for processID in processIDs where profileExitSources[processID] == nil {
+            let source = DispatchSource.makeProcessSource(
+                identifier: pid_t(processID),
+                eventMask: .exit,
+                queue: profileExitQueue
+            )
+            source.setEventHandler { [weak self] in
+                // Run the safety-critical invalidation before waiting for the UI
+                // thread. This observer is armed before Keychain mutation, and
+                // taking Claude's shared config lock preserves concurrent writes.
+                do {
+                    try ClaudeConfigFileStore().invalidateOAuthAccount()
+                } catch {
+                    Logger(subsystem: "Claudeometer", category: "MultiAccountController")
+                        .error("exit-triggered profile invalidation failed: \(String(describing: error), privacy: .public)")
+                }
+                Task { @MainActor in self?.profileProcessDidExit(processID) }
+            }
+            profileExitSources[processID] = source
+            source.resume()
+        }
+    }
+
+    private func profileProcessDidExit(_ processID: Int32) {
+        profileExitSources[processID]?.cancel()
+        profileExitSources[processID] = nil
+        observedExitedProfileProcessIDs.insert(processID)
+
+        // The final old session has exited. Invalidate immediately even if a new
+        // Claude process is already starting; that new PID must not keep the old
+        // account's cached profile alive.
+        if profileExitSources.isEmpty, manager.snapshot().profileInvalidationPending {
+            do {
+                try manager.finishProfileReconciliation()
+            } catch {
+                logger.error("final profile invalidation failed: \(String(describing: error), privacy: .public)")
+            }
+        }
+        _ = reconcileOrScheduleRetry()
+        reload()
+        onChange?()
+    }
+
+    private func cancelProfileExitSources() {
+        for source in profileExitSources.values { source.cancel() }
+        profileExitSources.removeAll()
+        observedExitedProfileProcessIDs.removeAll()
     }
 }

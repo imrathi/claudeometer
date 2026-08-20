@@ -20,4 +20,11 @@ import Testing
     @Test func emptyListIsNotRunning() {
         #expect(ClaudeProcessDetector(lister: { [] }).isClaudeRunning() == false)
     }
+
+    @Test func parsesClaudeProcessIDsWithoutIncludingClaudeometer() {
+        let entries = ClaudeProcessDetector.parsePgrepOutput("123 claude\n124 /Users/x/.local/bin/claude\n125 claudeometer\n")
+        let detector = ClaudeProcessDetector(processLister: { entries })
+
+        #expect(detector.runningClaudeProcessIDs() == Set([123, 124]))
+    }
 }
