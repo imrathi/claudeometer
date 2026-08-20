@@ -6,18 +6,59 @@ import Foundation
 final class FakeCredentialStore: CredentialStore, @unchecked Sendable {
     var items: [String: CredentialBlob] = [:]
     var acctAttribute: String? = "Claude Code"
+    var deleteFailures: Set<String> = []
+    var failingWriteNumbers: Set<Int> = []
+    var writeCount = 0
+    var onWrite: (() -> Void)?
 
     func read(service: String) throws -> CredentialBlob? { items[service] }
-    func write(service: String, account: String, blob: CredentialBlob) throws { items[service] = blob }
-    func delete(service: String) throws { items[service] = nil }
+    func write(service: String, account: String, blob: CredentialBlob) throws {
+        writeCount += 1
+        if failingWriteNumbers.contains(writeCount) { throw FakeConfigError.credentialWriteFailed }
+        items[service] = blob
+        onWrite?()
+    }
+    func delete(service: String) throws {
+        if deleteFailures.contains(service) { throw FakeConfigError.credentialDeleteFailed }
+        items[service] = nil
+    }
     func accountAttribute(service: String) throws -> String? { acctAttribute }
+}
+
+private enum FakeConfigError: Error, Equatable {
+    case cannotInvalidate
+    case credentialWriteFailed
+    case credentialDeleteFailed
+}
+
+private final class FailingClaudeConfigStore: ClaudeConfigStore, @unchecked Sendable {
+    func oauthAccountSnapshot() throws -> OAuthAccountSnapshot { OAuthAccountSnapshot(json: Data("{}".utf8)) }
+    func invalidateOAuthAccount() throws { throw FakeConfigError.cannotInvalidate }
+    func restoreOAuthAccount(_ snapshot: OAuthAccountSnapshot) throws {}
+}
+
+private final class EventLog: @unchecked Sendable {
+    var values: [String] = []
+}
+
+private final class RecordingClaudeConfigStore: ClaudeConfigStore, @unchecked Sendable {
+    let events: EventLog
+    init(events: EventLog) { self.events = events }
+    func oauthAccountSnapshot() throws -> OAuthAccountSnapshot { OAuthAccountSnapshot(json: nil) }
+    func invalidateOAuthAccount() throws { events.values.append("profile") }
+    func restoreOAuthAccount(_ snapshot: OAuthAccountSnapshot) throws {}
 }
 
 @Suite struct AccountManagerTests {
     let ccService = ClaudeometerConstants.claudeCodeKeychainService
 
     func makeManager(_ fake: FakeCredentialStore, dir: URL, now: @escaping () -> Date = { Date(timeIntervalSince1970: 1000) }) -> AccountManager {
-        AccountManager(credentialStore: fake, store: AccountStore(directory: dir), now: now)
+        AccountManager(
+            credentialStore: fake,
+            store: AccountStore(directory: dir),
+            claudeConfigStore: ClaudeConfigFileStore(fileURL: dir.appendingPathComponent(".claude.json")),
+            now: now
+        )
     }
 
     func tempDir() throws -> URL {
@@ -75,6 +116,165 @@ final class FakeCredentialStore: CredentialStore, @unchecked Sendable {
         #expect(borrow?.activeAccountId == priya.id)
         #expect(borrow?.selfAccountId == me.id)
         #expect(borrow?.revertAt == Date(timeIntervalSince1970: 1000 + 7200))
+    }
+
+    @Test func switchInvalidatesCachedOAuthAccount() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let configURL = dir.appendingPathComponent(".claude.json")
+        try Data(#"{"oauthAccount":{"accountUuid":"old-account"},"numStartups":9}"#.utf8).write(to: configURL)
+        let mgr = makeManager(fake, dir: dir)
+        _ = try mgr.captureCurrent(label: "Me", isSelf: true)
+        fake.items[ccService] = blob("OTHER-CREDS")
+        let other = try mgr.captureCurrent(label: "Other", isSelf: false)
+        fake.items[ccService] = blob("MY-CREDS")
+
+        try mgr.switchTo(accountId: other.id, duration: 3600)
+
+        let config = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any]
+        #expect(config?["oauthAccount"] == nil)
+        #expect(config?["numStartups"] as? Int == 9)
+    }
+
+    @Test func switchRestoresCredentialWhenProfileInvalidationFails() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let bootstrap = makeManager(fake, dir: dir)
+        _ = try bootstrap.captureCurrent(label: "Me", isSelf: true)
+        fake.items[ccService] = blob("OTHER-CREDS")
+        let other = try bootstrap.captureCurrent(label: "Other", isSelf: false)
+        fake.items[ccService] = blob("MY-CREDS")
+        let mgr = AccountManager(
+            credentialStore: fake,
+            store: AccountStore(directory: dir),
+            claudeConfigStore: FailingClaudeConfigStore()
+        )
+
+        #expect(throws: FakeConfigError.cannotInvalidate) {
+            try mgr.switchTo(accountId: other.id, duration: 3600)
+        }
+
+        #expect(fake.items[ccService] == blob("MY-CREDS"))
+        #expect(mgr.snapshot().activeBorrow == nil)
+    }
+
+    @Test func switchInvalidatesProfileBeforeInstallingTargetCredential() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let bootstrap = makeManager(fake, dir: dir)
+        _ = try bootstrap.captureCurrent(label: "Me", isSelf: true)
+        fake.items[ccService] = blob("OTHER-CREDS")
+        let other = try bootstrap.captureCurrent(label: "Other", isSelf: false)
+        fake.items[ccService] = nil
+        let events = EventLog()
+        fake.onWrite = { events.values.append("credential") }
+        let manager = AccountManager(
+            credentialStore: fake,
+            store: AccountStore(directory: dir),
+            claudeConfigStore: RecordingClaudeConfigStore(events: events)
+        )
+
+        try manager.switchTo(accountId: other.id, duration: 3600)
+
+        #expect(events.values == ["profile", "credential"])
+    }
+
+    @Test func incompleteRollbackStaysJournaledForLaunchRecovery() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let bootstrap = makeManager(fake, dir: dir)
+        _ = try bootstrap.captureCurrent(label: "Me", isSelf: true)
+        fake.items[ccService] = blob("OTHER-CREDS")
+        let other = try bootstrap.captureCurrent(label: "Other", isSelf: false)
+        fake.items[ccService] = blob("MY-CREDS")
+        fake.writeCount = 0
+        fake.failingWriteNumbers = [2, 3] // target install, then rollback restore
+        let events = EventLog()
+        let manager = AccountManager(
+            credentialStore: fake,
+            store: AccountStore(directory: dir),
+            claudeConfigStore: RecordingClaudeConfigStore(events: events)
+        )
+
+        #expect(throws: AccountManager.ManagerError.rollbackIncomplete) {
+            try manager.switchTo(accountId: other.id, duration: 3600)
+        }
+
+        #expect(manager.snapshot().pendingTransaction != nil)
+    }
+
+    @Test func reconcilePendingSwitchRestoresPreviousCredentialAndProfile() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let configURL = dir.appendingPathComponent(".claude.json")
+        try Data(#"{"oauthAccount":{"accountUuid":"self-account"},"other":1}"#.utf8).write(to: configURL)
+        let manager = makeManager(fake, dir: dir)
+        let me = try manager.captureCurrent(label: "Me", isSelf: true)
+        fake.items[ccService] = blob("OTHER-CREDS")
+        _ = try manager.captureCurrent(label: "Other", isSelf: false)
+        let configStore = ClaudeConfigFileStore(fileURL: configURL)
+        let profile = try configStore.oauthAccountSnapshot()
+        try configStore.invalidateOAuthAccount()
+        var file = manager.snapshot()
+        file.pendingTransaction = AccountSwitchTransaction(
+            previousAccountId: me.id,
+            previousLiveCredentialWasPresent: true,
+            oauthAccount: profile
+        )
+        try AccountStore(directory: dir).save(file)
+
+        try manager.reconcilePendingWork()
+
+        #expect(fake.items[ccService] == blob("MY-CREDS"))
+        #expect(manager.snapshot().pendingTransaction == nil)
+        let config = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any]
+        let oauth = config?["oauthAccount"] as? [String: Any]
+        #expect(oauth?["accountUuid"] as? String == "self-account")
+    }
+
+    @Test func reconcileRestoresAnOriginallyMissingLiveCredentialAsMissing() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let manager = makeManager(fake, dir: dir)
+        let me = try manager.captureCurrent(label: "Me", isSelf: true)
+        fake.items[ccService] = blob("TRANSITIONAL-CREDS")
+        var file = manager.snapshot()
+        file.pendingTransaction = AccountSwitchTransaction(
+            previousAccountId: me.id,
+            previousLiveCredentialWasPresent: false,
+            oauthAccount: OAuthAccountSnapshot(json: nil)
+        )
+        try AccountStore(directory: dir).save(file)
+
+        try manager.reconcilePendingWork()
+
+        #expect(fake.items[ccService] == nil)
+        #expect(manager.snapshot().pendingTransaction == nil)
+    }
+
+    @Test func successfulSwitchKeepsProfileReconciliationPendingUntilFinished() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let manager = makeManager(fake, dir: dir)
+        _ = try manager.captureCurrent(label: "Me", isSelf: true)
+        fake.items[ccService] = blob("OTHER-CREDS")
+        let other = try manager.captureCurrent(label: "Other", isSelf: false)
+        fake.items[ccService] = blob("MY-CREDS")
+
+        try manager.switchTo(accountId: other.id, duration: 3600, existingClaudeProcessIDs: [101, 202])
+        #expect(manager.snapshot().profileInvalidationPending == true)
+        #expect(manager.snapshot().profileInvalidationProcessIDs == [101, 202])
+
+        try manager.finishProfileReconciliation()
+        #expect(manager.snapshot().profileInvalidationPending == false)
+        #expect(manager.snapshot().profileInvalidationProcessIDs == nil)
     }
 
     @Test func revertRestoresSelf() throws {
@@ -180,6 +380,27 @@ final class FakeCredentialStore: CredentialStore, @unchecked Sendable {
         #expect(mgr.snapshot().accounts.contains { $0.id == borrowed.id } == false)  // metadata gone
         #expect(fake.items[borrowed.keychainService] == nil)                          // keychain item gone
         #expect(mgr.snapshot().accounts.filter { $0.isSelf }.count == 1)              // self remains
+    }
+
+    @Test func failedBorrowedSecretCleanupIsPersistedAndRetried() throws {
+        let fake = FakeCredentialStore()
+        fake.items[ccService] = blob("MY-CREDS")
+        let dir = try tempDir()
+        let mgr = makeManager(fake, dir: dir)
+        _ = try mgr.captureCurrent(label: "Me", isSelf: true)
+        let borrowed = try mgr.importAccount(label: "Borrowed", blob: blob("BORROWED-CREDS"))
+        try mgr.switchTo(accountId: borrowed.id, duration: 3600)
+        fake.deleteFailures.insert(borrowed.keychainService)
+
+        try mgr.revert()
+
+        #expect(mgr.snapshot().pendingCredentialDeletions == [borrowed.id])
+        #expect(fake.items[borrowed.keychainService] == blob("BORROWED-CREDS"))
+
+        fake.deleteFailures.remove(borrowed.keychainService)
+        try mgr.reconcilePendingWork()
+        #expect(mgr.snapshot().pendingCredentialDeletions.isEmpty)
+        #expect(fake.items[borrowed.keychainService] == nil)
     }
 
     @Test func importSweepsStaleBorrowedAccounts() throws {

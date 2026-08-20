@@ -43,10 +43,46 @@ public struct Account: Codable, Equatable, Identifiable, Sendable {
 public struct AccountsFile: Codable, Equatable, Sendable {
     public var accounts: [Account]
     public var activeBorrow: ActiveBorrow?
+    /// Durable compensation record. It is written before Keychain/profile
+    /// mutation and cleared only after the new account state commits.
+    public var pendingTransaction: AccountSwitchTransaction?
+    /// Borrowed Keychain items whose deletion must be retried after a crash or
+    /// Keychain failure. UUID is enough to reconstruct the vault service name.
+    public var pendingCredentialDeletions: [UUID]
+    /// While true, Claudeometer keeps removing `oauthAccount` so an older running
+    /// Claude process cannot repopulate stale identity for newly launched sessions.
+    public var profileInvalidationPending: Bool
+    /// Exact Claude process IDs that existed when the credential changed. `nil`
+    /// means legacy state written before PID tracking; an empty array means the
+    /// switch happened with no running Claude sessions.
+    public var profileInvalidationProcessIDs: [Int32]?
 
-    public init(accounts: [Account] = [], activeBorrow: ActiveBorrow? = nil) {
+    public init(accounts: [Account] = [], activeBorrow: ActiveBorrow? = nil,
+                pendingTransaction: AccountSwitchTransaction? = nil,
+                pendingCredentialDeletions: [UUID] = [],
+                profileInvalidationPending: Bool = false,
+                profileInvalidationProcessIDs: [Int32]? = nil) {
         self.accounts = accounts
         self.activeBorrow = activeBorrow
+        self.pendingTransaction = pendingTransaction
+        self.pendingCredentialDeletions = pendingCredentialDeletions
+        self.profileInvalidationPending = profileInvalidationPending
+        self.profileInvalidationProcessIDs = profileInvalidationProcessIDs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accounts, activeBorrow, pendingTransaction, pendingCredentialDeletions
+        case profileInvalidationPending, profileInvalidationProcessIDs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accounts = try container.decodeIfPresent([Account].self, forKey: .accounts) ?? []
+        activeBorrow = try container.decodeIfPresent(ActiveBorrow.self, forKey: .activeBorrow)
+        pendingTransaction = try container.decodeIfPresent(AccountSwitchTransaction.self, forKey: .pendingTransaction)
+        pendingCredentialDeletions = try container.decodeIfPresent([UUID].self, forKey: .pendingCredentialDeletions) ?? []
+        profileInvalidationPending = try container.decodeIfPresent(Bool.self, forKey: .profileInvalidationPending) ?? false
+        profileInvalidationProcessIDs = try container.decodeIfPresent([Int32].self, forKey: .profileInvalidationProcessIDs)
     }
 
     public var selfAccount: Account? {
@@ -69,6 +105,19 @@ public struct AccountsFile: Codable, Equatable, Sendable {
     }
 }
 
+public struct AccountSwitchTransaction: Codable, Equatable, Sendable {
+    public let previousAccountId: UUID
+    public let previousLiveCredentialWasPresent: Bool
+    public let oauthAccount: OAuthAccountSnapshot
+
+    public init(previousAccountId: UUID, previousLiveCredentialWasPresent: Bool,
+                oauthAccount: OAuthAccountSnapshot) {
+        self.previousAccountId = previousAccountId
+        self.previousLiveCredentialWasPresent = previousLiveCredentialWasPresent
+        self.oauthAccount = oauthAccount
+    }
+}
+
 /// Persists `AccountsFile` as `accounts.json` in the given directory. Secrets are
 /// NEVER written here — only metadata and borrow state.
 public final class AccountStore {
@@ -79,10 +128,26 @@ public final class AccountStore {
     }
 
     public func load() -> AccountsFile {
-        guard let data = try? Data(contentsOf: fileURL) else { return AccountsFile() }
+        (try? loadForRecovery()) ?? AccountsFile()
+    }
+
+    /// Strict load used before any credential recovery or mutation. A corrupt or
+    /// unreadable journal must stop the operation, never masquerade as empty state.
+    public func loadForRecovery() throws -> AccountsFile {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return AccountsFile() }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            throw AccountStoreError.unreadable
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode(AccountsFile.self, from: data)) ?? AccountsFile()
+        do {
+            return try decoder.decode(AccountsFile.self, from: data)
+        } catch {
+            throw AccountStoreError.invalidData
+        }
     }
 
     public func save(_ file: AccountsFile) throws {
@@ -93,4 +158,9 @@ public final class AccountStore {
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try encoder.encode(file).write(to: fileURL, options: .atomic)
     }
+}
+
+public enum AccountStoreError: Error, Equatable {
+    case unreadable
+    case invalidData
 }

@@ -784,7 +784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // Tapping the self row (no submenu) switches back; other rows use their submenu,
         // so their own tap action never fires (AppKit routes the click to the submenu).
         guard let raw = sender.representedObject as? String, let id = UUID(uuidString: raw) else { return }
-        if multiAccount.isSelfAccount(id: id) { multiAccount.switchBack() }
+        if multiAccount.isSelfAccount(id: id) { switchBackToSelf() }
     }
 
     @objc func saveCurrentAccountTapped() {
@@ -820,7 +820,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     @objc func switchBackTapped() {
-        multiAccount.switchBack()
+        switchBackToSelf()
+    }
+
+    private func switchBackToSelf() {
+        let claudeWasRunning = multiAccount.isClaudeRunning()
+        if let message = multiAccount.switchBack() {
+            showErrorAlert(title: "Couldn't switch account", message: message)
+        } else if claudeWasRunning {
+            warnClaudeRunning()
+        }
     }
 
     // MARK: team
@@ -1110,7 +1119,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 notifiedApprovedIds.insert(request.requestId)
                 let content = UNMutableNotificationContent()
                 content.title = "Claudeometer · borrow approved"
-                content.body = "\(request.lenderName) approved your request — you're on their quota for \(request.hours)h."
+                if multiAccount.isClaudeRunning() {
+                    content.body = "\(request.lenderName) approved your request. Running Claude sessions were not closed; start a new session when you're ready to use the borrowed quota."
+                } else {
+                    content.body = "\(request.lenderName) approved your request — new Claude sessions can use their quota for \(request.hours)h."
+                }
                 content.sound = .default
                 let identifier = "claudeometer-borrow-approved-\(request.requestId)"
                 UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
@@ -1148,7 +1161,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func sendBorrowEndedNotification() {
         let content = UNMutableNotificationContent()
         content.title = "Claudeometer · borrow ended"
-        content.body = "Borrow ended — you're back on your own account."
+        if multiAccount.isClaudeRunning() {
+            content.body = "Your own account is restored for new Claude sessions. Running sessions were not closed."
+        } else {
+            content.body = "Borrow ended — new Claude sessions will use your own account."
+        }
         content.sound = .default
         let identifier = "claudeometer-borrow-ended-\(Int(Date().timeIntervalSince1970))"
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
@@ -1177,8 +1194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func warnClaudeRunning() {
         let alert = NSAlert()
-        alert.messageText = "Switched — restart `claude` to use it"
-        alert.informativeText = "A claude session is running. The new account takes effect the next time you start claude; your current session is unaffected."
+        alert.messageText = "Switched for new Claude sessions"
+        alert.informativeText = "Running Claude sessions were not closed. They normally keep their in-memory account, but may adopt the selected account if Claude refreshes authentication. Start a new session, or close and resume one when you're ready, to use the selected account immediately."
         alert.addButton(withTitle: "OK")
         alert.runModal()
     }
